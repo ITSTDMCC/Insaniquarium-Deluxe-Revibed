@@ -1340,6 +1340,15 @@ pub fn FUN_0054ba40(g: &mut G, this: Ptr) -> bool {
     crate::sexy::sexy_app_base::vfunction69(g, this, !full, true, false);
     let cursors = vcall!(g, o.offset_0x10, checkbox.vfunction72);
     crate::sexy::sexy_app_base::FUN_004891d0(g, this, cursors);
+    // (Port additions) HD art and the frame rate, when changed.
+    let hd = vcall!(g, o.hd_art, checkbox.vfunction72);
+    if g.w(o.hd_art).offset_0x0 && hd != g.hd.enabled {
+        crate::host::choices::set_art(g, hd);
+    }
+    let rate = if vcall!(g, o.fast, checkbox.vfunction72) { 120 } else { 60 };
+    if rate != crate::host::choices::rate(g) {
+        crate::host::choices::set_rate(g, rate);
+    }
     // Kid Mode belongs to the profile: set its flag and save it (from the main menu only).
     let kid = vcall!(g, o.kid_mode, checkbox.vfunction72);
     let profile = g.wfa(this).offset_0x18c;

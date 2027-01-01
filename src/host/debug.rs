@@ -206,7 +206,8 @@ pub fn keys(
     if menu.open && pressed(KeyCode::Digit4) {
         let has_art = *menu.hd_art.get_or_insert_with(|| g.vfs.root.join("hd").is_dir());
         menu.message = if has_art {
-            g.hd.enabled = !g.hd.enabled;
+            let on = !g.hd.enabled;
+            super::choices::set_art(&mut g, on);
             format!("HD art {}.", if g.hd.enabled { "on" } else { "off" })
         } else {
             "No HD art in the game folder (see README, \"HD art\").".into()
@@ -379,10 +380,11 @@ pub fn overlay(
 /// coin, pearl or other item under the cursor gets the mouse press a click would give it
 /// (`Coin::MouseDown`), so it is collected as if clicked. Test hook:
 /// `WINFISH_DEBUG_HOLD=<y>` holds the button with the cursor sweeping across the tank at y.
-pub fn auto_collect(menu: Res<DebugMenu>, buttons: Res<ButtonInput<MouseButton>>, host: Res<HostState>, mut g: ResMut<G>) {
+pub fn auto_collect(menu: Res<DebugMenu>, buttons: Res<ButtonInput<MouseButton>>, host: Res<HostState>, mut g: ResMut<G>, mut last: Local<Option<(i32, i32)>>) {
     let sweep = std::env::var("WINFISH_DEBUG_HOLD").ok().and_then(|v| v.parse::<i32>().ok());
     let held = buttons.pressed(MouseButton::Left) || sweep.is_some();
     if !menu.auto_collect || !held || !host.booted {
+        *last = None;
         return;
     }
     let cursor = match sweep {
@@ -390,18 +392,25 @@ pub fn auto_collect(menu: Res<DebugMenu>, buttons: Res<ButtonInput<MouseButton>>
         None => host.last_mouse,
     };
     let Some((mx, my)) = cursor else { return };
+    let (lx, ly) = last.replace((mx, my)).unwrap_or((mx, my));
     let board = running_tank(&mut g);
     if board == NULL {
         return;
     }
+    // Every spot passed over since the last frame: a quick sweep skips no coin.
+    let steps = ((mx - lx).abs().max((my - ly).abs()) / 8).max(1);
     let coins = g.board(board).offset_0xc[crate::game::board_level::vec_index(0xa8)].clone();
     for c in coins {
         if !g.is_live(c) || g.coin(c).offset_0x44 {
             continue;
         }
         let (x, y, w, h) = (g.wc(c).offset_0x2c, g.wc(c).offset_0x30, g.wc(c).offset_0x34, g.wc(c).offset_0x38);
-        if mx >= x && mx < x + w && my >= y && my < y + h {
-            crate::game::coin::vfunction55(&mut g, c, mx - x, my - y, 1);
+        for i in 1..=steps {
+            let (px, py) = (lx + (mx - lx) * i / steps, ly + (my - ly) * i / steps);
+            if px >= x && px < x + w && py >= y && py < y + h {
+                crate::game::coin::vfunction55(&mut g, c, px - x, py - y, 1);
+                break;
+            }
         }
     }
 }

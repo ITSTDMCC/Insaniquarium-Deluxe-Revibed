@@ -113,6 +113,8 @@ pub struct HdScreen {
     pub dirty: bool,
     /// Images with a file path allocated since the last frame (their HD art is requested).
     pub created: Vec<Ptr>,
+    /// Each tile's calls as last painted (see paint).
+    tiles: Vec<u64>,
     /// The game folder's `hd` directory, when it exists (checked once).
     dir: Option<Option<PathBuf>>,
     /// HD art by image (keyed with its file path, since heap slots are reused).
@@ -227,6 +229,7 @@ impl HdScreen {
                 self.bits[(y * self.width + x) as usize] = screen[((y / K) * w + x / K) as usize] | 0xff00_0000;
             }
         }
+        self.tiles.clear();
         self.active = true;
         self.dirty = true;
     }
@@ -238,7 +241,6 @@ impl HdScreen {
         if cmds.is_empty() {
             return;
         }
-        self.dirty = true;
         let mut sources: HashMap<Ptr, Source> = HashMap::new();
         for c in cmds {
             let (image, additive) = match *c {
@@ -251,7 +253,9 @@ impl HdScreen {
             };
             if !sources.contains_key(&image) {
                 let art = self.art(g, image);
-                sources.insert(image, Source { art, has_alpha: None });
+                let Some(img) = image_of(g, image) else { continue };
+                let bits = if art.is_none() { img.mBits.clone() } else { Vec::new() };
+                sources.insert(image, Source { art, has_alpha: None, width: img.offset_0x20, height: img.offset_0x24, bits });
             }
             if additive {
                 let src = sources.get_mut(&image).unwrap();
@@ -261,9 +265,72 @@ impl HdScreen {
             }
         }
         let (w, h) = (self.width, self.height);
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16) as i32 * 2;
-        let rows = (h + threads - 1) / threads;
-        let sources = &sources;
+        let (cols, rows) = (w / (TILE * K), h / (TILE * K));
+        // A tile whose calls are the same as when it was last painted comes out the same: it
+        // is not painted again. (Each call's art goes into the comparison. An image without
+        // art may have changed, so tiles drawing one are always painted.)
+        let mut lists = vec![TILE_EMPTY; (cols * rows) as usize];
+        for c in cmds {
+            let Some(r) = cmd_rect(c) else { continue };
+            let (image, cacheable) = match *c {
+                ImageCmd::Blt { image, .. } | ImageCmd::BltMirror { image, .. } | ImageCmd::BltF { image, .. } | ImageCmd::BltStretched { image, .. } | ImageCmd::BltStretchedMirror { image, .. } => (image, sources.get(&image).is_some_and(|s| s.art.is_some())),
+                _ => (NULL, true),
+            };
+            let art = sources.get(&image).and_then(|s| s.art.as_ref()).map_or(0, |a| Arc::as_ptr(a) as usize as u64);
+            let mut hash = TILE_EMPTY ^ art;
+            for b in format!("{c:?}").bytes() {
+                hash = (hash ^ b as u64).wrapping_mul(FNV_PRIME);
+            }
+            for ty in (r.mY / TILE).max(0)..((r.mY + r.mHeight - 1) / TILE + 1).min(rows) {
+                for tx in (r.mX / TILE).max(0)..((r.mX + r.mWidth - 1) / TILE + 1).min(cols) {
+                    let t = &mut lists[(ty * cols + tx) as usize];
+                    *t = if cacheable && *t != TILE_ALWAYS { (*t ^ hash).wrapping_mul(FNV_PRIME) | 1 } else { TILE_ALWAYS };
+                }
+            }
+        }
+        self.tiles.resize(lists.len(), TILE_ALWAYS);
+        let mut bands: Vec<Vec<(i32, i32)>> = vec![Vec::new(); rows as usize];
+        for ty in 0..rows {
+            let band = &mut bands[ty as usize];
+            for tx in 0..cols {
+                let t = (ty * cols + tx) as usize;
+                if lists[t] == TILE_EMPTY || (lists[t] != TILE_ALWAYS && lists[t] == self.tiles[t]) {
+                    continue;
+                }
+                self.tiles[t] = lists[t];
+                let (x0, x1) = (tx * TILE * K, (tx + 1) * TILE * K);
+                match band.last_mut() {
+                    Some(run) if run.1 == x0 => run.1 = x1,
+                    _ => band.push((x0, x1)),
+                }
+            }
+        }
+        if bands.iter().all(|b| b.is_empty()) {
+            return;
+        }
+        let job = PaintJob { bits: std::mem::take(&mut self.bits), width: w, height: h, bands, cmds, sources };
+        self.bits = job.run();
+        self.dirty = true;
+    }
+}
+
+/// One frame's painting: the calls, and everything they need from the game.
+struct PaintJob<'a> {
+    bits: Vec<u32>,
+    width: i32,
+    height: i32,
+    /// The runs of tiles (x0, x1 in HD pixels) to paint in each band of tiles.
+    bands: Vec<Vec<(i32, i32)>>,
+    cmds: &'a [ImageCmd],
+    sources: HashMap<Ptr, Source>,
+}
+
+impl PaintJob<'_> {
+    /// Paints the bands in parallel; each applies every call in order, so the result is the
+    /// same as painting them one after another. Gives the screen back.
+    fn run(self) -> Vec<u32> {
+        let PaintJob { mut bits, width: w, height: h, bands, cmds, sources } = self;
+        let band_rows = TILE * K;
         // (On a pool of threads kept running, one per core, instead of new threads started
         // for every frame.)
         static POOL: std::sync::OnceLock<bevy::tasks::TaskPool> = std::sync::OnceLock::new();
@@ -271,37 +338,75 @@ impl HdScreen {
             let n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
             bevy::tasks::TaskPoolBuilder::new().num_threads(n).thread_name("HD paint".into()).build()
         });
+        let (bands, sources) = (&bands, &sources);
         pool.scope(|scope| {
-            for (i, band) in self.bits.chunks_mut((rows * w) as usize).enumerate() {
-                let y0 = i as i32 * rows;
+            for (i, band) in bits.chunks_mut((band_rows * w) as usize).enumerate() {
+                if bands[i].is_empty() {
+                    continue;
+                }
+                let y0 = i as i32 * band_rows;
                 scope.spawn(async move {
-                    let mut p = Painter { bits: band, width: w, y0, y1: (y0 + rows).min(h) };
-                    for c in cmds {
-                        p.apply(g, sources, c);
+                    for &(x0, x1) in &bands[i] {
+                        let mut p = Painter { bits: &mut *band, width: w, x0, x1, y0, y1: (y0 + band_rows).min(h) };
+                        for c in cmds {
+                            p.apply(sources, c);
+                        }
                     }
                 });
             }
         });
+        bits
     }
+}
+
+/// The side of the tiles [`HdScreen::paint`] tracks (in 640x480 pixels).
+const TILE: i32 = 16;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+/// A tile no call touched (and, in `tiles`, nothing to compare with). A real list is odd.
+const TILE_EMPTY: u64 = 0;
+/// A tile that is always painted.
+const TILE_ALWAYS: u64 = 2;
+
+/// Where a call may draw, in 640x480 pixels.
+fn cmd_rect(c: &ImageCmd) -> Option<Rect> {
+    use crate::sexy::graphics::FUN_00468430 as intersect;
+    let r = match *c {
+        ImageCmd::Blt { x, y, src, .. } | ImageCmd::BltMirror { x, y, src, .. } => Rect::new(x, y, src.mWidth, src.mHeight),
+        ImageCmd::BltF { x, y, src, clip, .. } => intersect(&Rect::new(x.floor() as i32, y.floor() as i32, src.mWidth + 1, src.mHeight + 1), &clip),
+        ImageCmd::BltStretched { dest, clip, .. } | ImageCmd::BltStretchedMirror { dest, clip, .. } => intersect(&dest, &clip),
+        ImageCmd::FillRect { rect, .. } => rect,
+        ImageCmd::DrawRect { rect, .. } => Rect::new(rect.mX, rect.mY, rect.mWidth + 1, rect.mHeight + 1),
+        ImageCmd::DrawLine { x1, y1, x2, y2, .. } => {
+            let (x, y) = (x1.min(x2).floor() as i32, y1.min(y2).floor() as i32);
+            Rect::new(x, y, (x1 - x2).abs().ceil() as i32 + 2, (y1 - y2).abs().ceil() as i32 + 2)
+        }
+    };
+    (r.mWidth > 0 && r.mHeight > 0).then_some(r)
 }
 
 /// An image's HD art (if any) and, for additive draws, `mHasAlpha`.
 struct Source {
     art: Option<Arc<HdImage>>,
     has_alpha: Option<bool>,
+    /// The image's size, and (without art, to enlarge) a copy of its pixels.
+    width: i32,
+    height: i32,
+    bits: Vec<u32>,
 }
 
 /// Paints into rows `y0..y1` of the HD screen (`bits` holds just those rows).
 struct Painter<'a> {
     bits: &'a mut [u32],
     width: i32,
+    x0: i32,
+    x1: i32,
     y0: i32,
     y1: i32,
 }
 
 impl Painter<'_> {
     fn bounds(&self) -> Rect {
-        Rect::new(0, self.y0, self.width, self.y1 - self.y0)
+        Rect::new(self.x0, self.y0, self.x1 - self.x0, self.y1 - self.y0)
     }
 
     #[inline]
@@ -309,26 +414,26 @@ impl Painter<'_> {
         &mut self.bits[((y - self.y0) * self.width + x) as usize]
     }
 
-    fn apply(&mut self, g: &G, sources: &HashMap<Ptr, Source>, cmd: &ImageCmd) {
+    fn apply(&mut self, sources: &HashMap<Ptr, Source>, cmd: &ImageCmd) {
         let k = K as f32;
         match *cmd {
             ImageCmd::Blt { image, x, y, src, color, draw_mode } => {
                 let d = Rect::new(x * K, y * K, src.mWidth * K, src.mHeight * K);
-                self.quad(g, sources, image, d, src, d, color, draw_mode, false);
+                self.quad(sources, image, d, src, d, color, draw_mode, false);
             }
             ImageCmd::BltMirror { image, x, y, src, color, draw_mode } => {
                 let d = Rect::new(x * K, y * K, src.mWidth * K, src.mHeight * K);
-                self.quad(g, sources, image, d, src, d, color, draw_mode, true);
+                self.quad(sources, image, d, src, d, color, draw_mode, true);
             }
             ImageCmd::BltF { image, x, y, src, clip, color, draw_mode } => {
                 let d = Rect::new((x * k).round() as i32, (y * k).round() as i32, src.mWidth * K, src.mHeight * K);
-                self.quad(g, sources, image, d, src, scale(clip), color, draw_mode, false);
+                self.quad(sources, image, d, src, scale(clip), color, draw_mode, false);
             }
             ImageCmd::BltStretched { image, dest, src, clip, color, draw_mode, .. } => {
-                self.quad(g, sources, image, scale(dest), src, scale(clip), color, draw_mode, false);
+                self.quad(sources, image, scale(dest), src, scale(clip), color, draw_mode, false);
             }
             ImageCmd::BltStretchedMirror { image, dest, src, clip, color, draw_mode, .. } => {
-                self.quad(g, sources, image, scale(dest), src, scale(clip), color, draw_mode, true);
+                self.quad(sources, image, scale(dest), src, scale(clip), color, draw_mode, true);
             }
             ImageCmd::FillRect { rect, color, draw_mode } => {
                 let r = crate::sexy::graphics::FUN_00468430(&scale(rect), &self.bounds());
@@ -347,7 +452,7 @@ impl Painter<'_> {
                     (r.mX, r.mY + 1, 1, r.mHeight - 1),
                     (r.mX + r.mWidth, r.mY + 1, 1, r.mHeight - 1),
                 ] {
-                    self.apply(g, sources, &ImageCmd::FillRect { rect: Rect::new(x, y, w, h), color, draw_mode });
+                    self.apply(sources, &ImageCmd::FillRect { rect: Rect::new(x, y, w, h), color, draw_mode });
                 }
             }
             ImageCmd::DrawLine { x1, y1, x2, y2, color, draw_mode } => {
@@ -356,7 +461,7 @@ impl Painter<'_> {
                     let t = i as f64 / steps as f64;
                     let x = (x1 + (x2 - x1) * t) as i32;
                     let y = (y1 + (y2 - y1) * t) as i32;
-                    self.apply(g, sources, &ImageCmd::FillRect { rect: Rect::new(x, y, 1, 1), color, draw_mode });
+                    self.apply(sources, &ImageCmd::FillRect { rect: Rect::new(x, y, 1, 1), color, draw_mode });
                 }
             }
         }
@@ -367,8 +472,8 @@ impl Painter<'_> {
     /// loop (`quad_reference`); the source columns are worked out once per call and the
     /// blend is picked once, outside the loops.
     #[allow(clippy::too_many_arguments)]
-    fn quad(&mut self, g: &G, sources: &HashMap<Ptr, Source>, image: Ptr, dest: Rect, src: Rect, clip: Rect, color: Color, mode: i32, mirror: bool) {
-        let Some(img) = image_of(g, image) else { return };
+    fn quad(&mut self, sources: &HashMap<Ptr, Source>, image: Ptr, dest: Rect, src: Rect, clip: Rect, color: Color, mode: i32, mirror: bool) {
+        let Some(source) = sources.get(&image) else { return };
         if dest.mWidth <= 0 || dest.mHeight <= 0 || src.mWidth <= 0 || src.mHeight <= 0 {
             return;
         }
@@ -377,11 +482,10 @@ impl Painter<'_> {
             return;
         }
         // The source rect must lie inside the image (cels never read their neighbours).
-        let s = crate::sexy::graphics::FUN_00468430(&src, &Rect::new(0, 0, img.offset_0x20, img.offset_0x24));
+        let s = crate::sexy::graphics::FUN_00468430(&src, &Rect::new(0, 0, source.width, source.height));
         if s.mWidth <= 0 || s.mHeight <= 0 {
             return;
         }
-        let source = &sources[&image];
         let ha = source.has_alpha.unwrap_or(false);
         let (x0, x1) = (area.mX, area.mX + area.mWidth);
         let width = self.width;
@@ -464,10 +568,24 @@ impl Painter<'_> {
                         }
                     }};
                 }
+                // (The two common blends again, with no choices left per pixel for the compiler
+                // to keep it from working on several pixels at a time.)
                 if mode == 1 {
-                    runs!(|d, p| additive_px(d, p, color, ha));
+                    let tint = |v: i32| if color == Color::WHITE { 256 } else { (v * color.mAlpha / 0xff) as u32 };
+                    let (tr, tg, tb) = (tint(color.mRed), tint(color.mGreen), tint(color.mBlue));
+                    runs!(|d: u32, p: u32| {
+                        let a = if ha { p >> 24 } else { 256 };
+                        let sr = ((p & 0xff0000) * tr >> 8) * a >> 8;
+                        let sg = ((p & 0xff00) * tg >> 8) * a >> 8;
+                        let sb = ((p & 0xff) * tb >> 8) * a >> 8;
+                        (d & 0xff00_0000) | (((sr + (d & 0xff0000)) >> 16).min(0xff) << 16) | (((sg + (d & 0xff00)) >> 8).min(0xff) << 8) | ((d & 0xff) + sb).min(0xff)
+                    });
                 } else if color == Color::WHITE {
-                    runs!(|d, p| normal_px(d, p, Color::WHITE));
+                    runs!(|d: u32, p: u32| {
+                        let a = p >> 24;
+                        let mixed = crate::sexy::blit::blend(d, p, a);
+                        if a == 0xff { p } else if a == 0 { d } else { mixed }
+                    });
                 } else {
                     runs!(|d, p| normal_px(d, p, color));
                 }
@@ -497,8 +615,8 @@ impl Painter<'_> {
                 // The bilinear taps and weights of each column and row, worked out once.
                 let xs: Vec<Tap> = us.iter().map(|&u| Tap::new(u - 0.5, s.mX, s.mWidth)).collect();
                 let row = |y: i32| Tap::new(row(y) - 0.5, s.mY, s.mHeight);
-                let w = img.offset_0x20;
-                let sample = |ty: &Tap, i: usize| bilinear_taps(&img.mBits, w, &xs[i], ty);
+                let w = source.width;
+                let sample = |ty: &Tap, i: usize| bilinear_taps(&source.bits, w, &xs[i], ty);
                 blend_by_mode!(row, sample);
             }
         }
@@ -719,7 +837,8 @@ mod tests {
             img.mBits = (0..w * h).map(|_| px(&mut rng)).collect();
             let p = g.alloc(Obj { vt: None, node: Node::Image(Box::new(img)) });
             let art = (i % 2 == 0).then(|| Arc::new(HdImage::new(w * K, h * K, (0..w * h * K * K).map(|_| if i == 2 || rng.next() % 3 == 0 { 0xff00_0000 | rng.next() } else { px(&mut rng) }).collect())));
-            sources.insert(p, Source { art, has_alpha: Some(i % 3 == 0) });
+            let bits = image_of(&g, p).unwrap().mBits.clone();
+            sources.insert(p, Source { art, has_alpha: Some(i % 3 == 0), width: w, height: h, bits });
             ids.push(p);
         }
         let colors = [Color::WHITE, Color { mRed: 255, mGreen: 255, mBlue: 255, mAlpha: 100 }, Color { mRed: 30, mGreen: 200, mBlue: 90, mAlpha: 220 }];
@@ -740,8 +859,8 @@ mod tests {
                 let clip = Rect::new(rng.range(-20, 100), rng.range(-20, 100), rng.range(0, 320), rng.range(0, 240));
                 let color = colors[rng.range(0, 3) as usize];
                 let (mode, mirror) = (rng.range(0, 2), rng.next() % 2 == 0);
-                Painter { bits: &mut a, width: w, y0: band0, y1: band1 }.quad(&g, &sources, image, dest, src, clip, color, mode, mirror);
-                Painter { bits: &mut b, width: w, y0: band0, y1: band1 }.quad_reference(&g, &sources, image, dest, src, clip, color, mode, mirror);
+                Painter { bits: &mut a, width: w, x0: 0, x1: w, y0: band0, y1: band1 }.quad(&sources, image, dest, src, clip, color, mode, mirror);
+                Painter { bits: &mut b, width: w, x0: 0, x1: w, y0: band0, y1: band1 }.quad_reference(&g, &sources, image, dest, src, clip, color, mode, mirror);
             }
             assert!(a == b, "round {round} differs");
         }
@@ -764,25 +883,26 @@ mod bench {
         let p = g.alloc(Obj { vt: None, node: Node::Image(Box::new(img)) });
         let art = Arc::new(HdImage::new(2560, 1920, (0..2560 * 1920u32).map(|i| 0xff00_0000 | i.wrapping_mul(2654435761) >> 8).collect()));
         let mut sources = HashMap::new();
-        sources.insert(p, Source { art: Some(art), has_alpha: Some(false) });
+        let pixels = image_of(&g, p).unwrap().mBits.clone();
+        sources.insert(p, Source { art: Some(art), has_alpha: Some(false), width: 640, height: 480, bits: pixels.clone() });
         let mut bits = vec![0xff00_0000u32; 2560 * 1920];
         let src = Rect::new(0, 0, 640, 480);
         let d = Rect::new(0, 0, 2560, 1920);
         for (name, newer) in [("reference", false), ("new", true), ("reference", false), ("new", true)] {
             let t = std::time::Instant::now();
             for _ in 0..10 {
-                let mut pa = Painter { bits: &mut bits, width: 2560, y0: 0, y1: 1920 };
-                if newer { pa.quad(&g, &sources, p, d, src, d, Color::WHITE, 0, false) } else { pa.quad_reference(&g, &sources, p, d, src, d, Color::WHITE, 0, false) }
+                let mut pa = Painter { bits: &mut bits, width: 2560, x0: 0, x1: 2560, y0: 0, y1: 1920 };
+                if newer { pa.quad(&sources, p, d, src, d, Color::WHITE, 0, false) } else { pa.quad_reference(&g, &sources, p, d, src, d, Color::WHITE, 0, false) }
             }
             eprintln!("{name}: {:.2} ms per full HD-art screen", t.elapsed().as_secs_f64() * 100.0);
         }
         // Without HD art (bilinear enlargement).
-        sources.insert(p, Source { art: None, has_alpha: Some(false) });
+        sources.insert(p, Source { art: None, has_alpha: Some(false), width: 640, height: 480, bits: pixels });
         for (name, newer) in [("reference bilinear", false), ("new bilinear", true)] {
             let t = std::time::Instant::now();
             for _ in 0..3 {
-                let mut pa = Painter { bits: &mut bits, width: 2560, y0: 0, y1: 1920 };
-                if newer { pa.quad(&g, &sources, p, d, src, d, Color::WHITE, 0, false) } else { pa.quad_reference(&g, &sources, p, d, src, d, Color::WHITE, 0, false) }
+                let mut pa = Painter { bits: &mut bits, width: 2560, x0: 0, x1: 2560, y0: 0, y1: 1920 };
+                if newer { pa.quad(&sources, p, d, src, d, Color::WHITE, 0, false) } else { pa.quad_reference(&g, &sources, p, d, src, d, Color::WHITE, 0, false) }
             }
             eprintln!("{name}: {:.2} ms per full screen", t.elapsed().as_secs_f64() * 1000.0 / 3.0);
         }

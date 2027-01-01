@@ -1,6 +1,6 @@
 //! `Sexy::OptionsDialog`: the Options dialog (dialog id 1): music and sound-effect sliders,
 //! the Fullscreen / Custom Cursors / Hardware Acceleration checkboxes (the port hides the
-//! last and adds Kid Mode in its place), and the Register,
+//! last and adds Kid Mode in its place, and a row with 120 fps and HD Art), and the Register,
 //! Help, web link, Check Updates and Back to Main Menu buttons. A MoneyDialog with a
 //! SliderListener part at +0x158 and a CheckboxListener part at +0x15c; `OptionsDialog_data`
 //! at +0x160 (the object is 400 bytes; the database's 44-byte type stops before the
@@ -40,6 +40,10 @@ pub struct OptionsDialog_data {
     /// (the port hides that one: it always draws in 3D); disabled unless opened from the main
     /// menu.
     pub kid_mode: Ptr,
+    /// The HD Art (id 11; hidden when there is none) and 120 fps (id 12) checkboxes, a row the
+    /// port adds (see `crate::host::choices`).
+    pub hd_art: Ptr,
+    pub fast: Ptr,
 }
 
 impl G {
@@ -125,6 +129,15 @@ pub fn FUN_005349d0(g: &mut G, param_1: Ptr, param_2: bool) -> Ptr {
     if !param_2 {
         vcall!(g, c, w.vfunction38, true);
     }
+    let hd = g.hd.enabled;
+    let c = FUN_00500b70(g, 11, this, hd);
+    g.options_dialog(this).hd_art = c;
+    if !crate::host::choices::has_art(g) {
+        vcall!(g, c, w.vfunction32, false);
+    }
+    let fast = crate::host::choices::rate(g) != 60;
+    let c = FUN_00500b70(g, 12, this, fast);
+    g.options_dialog(this).fast = c;
     // The port always draws with the original's 3D extras: no Hardware Acceleration box.
     vcall!(g, d_hw(g, this), w.vfunction32, false);
     let d = g.options_dialog(this).clone();
@@ -148,7 +161,7 @@ pub fn dtor_OptionsDialog(g: &mut G, this: Ptr) {
     let d = g.options_dialog(this).clone();
     for p in [
         d.offset_0x18, d.offset_0x20, d.offset_0x24, d.offset_0x4, d.offset_0x8, d.offset_0xc, d.offset_0x10, d.offset_0x14, d.offset_0x1c,
-        d.offset_0x28, d.kid_mode,
+        d.offset_0x28, d.kid_mode, d.hd_art, d.fast,
     ] {
         if p != NULL {
             vcall!(g, p, w.vfunction1, 1);
@@ -175,7 +188,8 @@ fn visible(g: &mut G, p: Ptr) -> bool {
 }
 
 /// port: 00530e60 Sexy::OptionsDialog::vfunction74
-/// `GetPreferredHeight(int)`: 0x148 (0x16a with Back to Main Menu), plus a row for
+/// `GetPreferredHeight(int)`: 0x148 (0x16a with Back to Main Menu), plus the port's row of
+/// checkboxes, a row for
 /// Register + Check Updates and one for the web link.
 pub fn vfunction74(g: &mut G, this: Ptr, _width: i32) -> i32 {
     let d = g.options_dialog(this).clone();
@@ -183,6 +197,7 @@ pub fn vfunction74(g: &mut G, this: Ptr, _width: i32) -> i32 {
     if !visible(g, d.offset_0x28) {
         h = 0x148;
     }
+    h += 0x2c;
     if visible(g, d.offset_0x18) && visible(g, d.offset_0x20) {
         h += 0x22;
     }
@@ -199,7 +214,7 @@ pub fn vfunction21(g: &mut G, this: Ptr, param_1: Ptr) {
     let d = g.options_dialog(this).clone();
     for p in [
         d.offset_0x18, d.offset_0x20, d.offset_0x1c, d.offset_0x4, d.offset_0x8, d.offset_0x10, d.offset_0x14, d.offset_0xc, d.offset_0x24,
-        d.offset_0x28, d.kid_mode,
+        d.offset_0x28, d.kid_mode, d.hd_art, d.fast,
     ] {
         vcall!(g, param_1, w.vfunction4, p);
     }
@@ -212,7 +227,7 @@ pub fn vfunction22(g: &mut G, this: Ptr, param_1: Ptr) {
     let d = g.options_dialog(this).clone();
     for p in [
         d.offset_0x18, d.offset_0x20, d.offset_0x1c, d.offset_0x4, d.offset_0x8, d.offset_0xc, d.offset_0x10, d.offset_0x14, d.offset_0x24,
-        d.offset_0x28, d.kid_mode,
+        d.offset_0x28, d.kid_mode, d.hd_art, d.fast,
     ] {
         vcall!(g, param_1, w.vfunction5, p);
     }
@@ -262,6 +277,8 @@ pub fn vfunction41(g: &mut G, this: Ptr, param_1: i32, param_2: i32, param_3: i3
     vcall!(g, d.offset_0x10, w.vfunction41, mx + 0xa1, my + 0x80, 0x2e, 0x2d);
     vcall!(g, d.offset_0x14, w.vfunction41, mx + 0x21, my + 0xac, 0x2e, 0x2d);
     vcall!(g, d.kid_mode, w.vfunction41, mx + 0x21, my + 0xac, 0x2e, 0x2d);
+    vcall!(g, d.fast, w.vfunction41, mx + 0x21, my + 0xd8, 0x2e, 0x2d);
+    vcall!(g, d.hd_art, w.vfunction41, mx + 0xa1, my + 0xd8, 0x2e, 0x2d);
 }
 
 /// port: 00531270 Sexy::OptionsDialog::vfunction1
@@ -303,7 +320,10 @@ pub fn vfunction27(g: &mut G, this: Ptr, gfx: &mut Graphics) {
     let d = g.options_dialog(this).clone();
     let (mx, my) = (g.wc(this).offset_0x2c, g.wc(this).offset_0x30);
     let kid: &[u8] = if g.w(d.kid_mode).offset_0x2 { b"Kid Mode (main menu only)" } else { b"Kid Mode" };
-    for (p, s) in [(d.offset_0xc, &b"Fullscreen"[..]), (d.offset_0x10, b"Custom Cursors"), (d.kid_mode, kid)] {
+    for (p, s) in [(d.offset_0xc, &b"Fullscreen"[..]), (d.offset_0x10, b"Custom Cursors"), (d.kid_mode, kid), (d.fast, b"120 fps"), (d.hd_art, b"HD Art")] {
+        if !visible(g, p) {
+            continue;
+        }
         let (x, y) = (g.wc(p).offset_0x2c - mx + 0x2b, g.wc(p).offset_0x30 - my + 0x18);
         FUN_00455cf0(gfx, g, s, x, y);
     }

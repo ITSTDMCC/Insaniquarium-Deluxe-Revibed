@@ -36,6 +36,7 @@ https://store.steampowered.com/app/3320/Insaniquarium_Deluxe/
 
 - Hardware Acceleration is always on: the game always uses the original's 3D look (shadows, light rays, tank decorations, smooth stretching), so the option is gone from Options.
 
+- HD Art and 120 fps: two checkboxes in Options, both saved. HD Art switches between the HD and the original art (it only shows when there is HD art, see below). 120 fps runs the game at up to 120 frames a second, or 60 when unchecked. It never goes above your monitor's refresh rate, and until you change the box it simply follows the monitor.
 - Kid Mode: a per-profile checkbox in Options (changeable from the main menu only) that makes the game gentler for younger players. Once a fish turns yellow it starves three times slower, up to 5 pets come along into each tank (instead of 3), fish swim away from nearby aliens so there's time to fight back, and money falls at 66% speed and stays on the floor twice as long. Off by default, saved with the profile.
 
 - Debug menu (experimental): press F1. It shows the frame rate, game updates per second, window size, HD art status, scaling filter, game speed, money and shells. 
@@ -93,9 +94,9 @@ Do the steps above first. Then:
    `Program Files`, run the Command Prompt as administrator so the tool can write there.
 6. **Turn the HD art on**: Start the game with `Play HD.bat` in the Insaniquarium-Deluxe-Revibed port folder (first edit its `GAME=` line if your game
    isn't in an `Insaniquarium Deluxe` folder next to this one). For a desktop shortcut, add
-   the game path and `--hd` to the end of its **Target**. It can also be toggled via the debug menu.
+   the game path and `--hd` to the end of its **Target**. It can also be turned on and off with **HD Art** in Options, which the game remembers (starting with `--hd` always turns it on).
 
-Without `--hd` the game always uses the original art, whether or not the `hd` folder exists.
+Without `--hd` the game uses the art last chosen in Options (the original art at first).
 To remove the HD art, delete the `hd` folder.
 
 ## Building with an AI agent
@@ -125,7 +126,7 @@ Add `--hd` at the end (or double-click `Play HD.bat`) to play with the HD art.
 
 ## HD art (optional, Powered by https://github.com/xinntao/real-esrgan)
 
-The game uses its original art unless you start it with `--hd`. HD art is made once, on your
+The game uses its original art unless you start it with `--hd` or check **HD Art** in Options. HD art is made once, on your
 PC, from your own copy of the game. Every image and font is enlarged 4x by Real-ESRGAN (an
 AI upscaler) and saved in a new `hd` folder inside the game folder. Your original game files
 are never changed, and no game art is stored in this repository.

@@ -9,6 +9,7 @@
 //! frame time as the clock.
 
 pub mod audio;
+pub mod choices;
 pub mod cursor;
 pub mod debug;
 pub mod music;
@@ -153,6 +154,7 @@ impl Plugin for WinFishPlugin {
             .insert_resource(ClearColor(bevy::color::Color::BLACK))
             .init_resource::<HostState>()
             .init_resource::<debug::DebugMenu>()
+            .add_systems(Last, choices::pace)
             .add_systems(Startup, (setup_screen, start_vfs_load, debug::setup, cursor::setup))
             .add_plugins(audio::plugin)
             .add_plugins(music::plugin)
@@ -302,7 +304,8 @@ fn setup_screen(
     mut materials: ResMut<Assets<upscale::UpscaleMaterial>>,
     mut host: ResMut<HostState>,
 ) {
-    commands.spawn(Camera2d);
+    // (One axis-aligned quad has no edges to smooth; multisampling would only cost GPU time.)
+    commands.spawn((Camera2d, Msaa::Off));
     let img = Image::new_fill(
         Extent3d { width: SCREEN_W, height: SCREEN_H, depth_or_array_layers: 1 },
         TextureDimension::D2,
@@ -336,6 +339,7 @@ fn poll_vfs_load(mut commands: Commands, task: Option<ResMut<VfsTask>>, mut g: R
                 info!("loaded {} game files", vfs.len());
                 g.vfs = vfs;
                 crate::sexy::app_host::registry_load(&mut g);
+                choices::restore_art(&mut g);
                 crate::game::boot::FUN_005024f0(&mut g);
                 host.booted = true;
             }
